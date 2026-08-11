@@ -4,12 +4,14 @@
 namespace ATAS.Indicators.Technical;
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
 using System.Drawing;
 using System.Globalization;
 using System.Linq;
+using System.Threading;
 
 using ATAS.Indicators.Drawing;
 
@@ -26,6 +28,9 @@ public class StructureMapAtasIndicator : Indicator
 	private const int BearishLeg = 0;
 	private const int MaxSourceObjectCache = 100;
 	private const int MaxRenderedObjectsHardLimit = 500;
+	private const int MaxRenderedEqualLevels = 120;
+	private const int MaxStyledLineSegments = 128;
+	private const int RenderRefreshIntervalMilliseconds = 100;
 
 	private static readonly Color SourceGreen = Color.FromArgb(255, 8, 153, 129);
 	private static readonly Color SourceRed = Color.FromArgb(255, 242, 54, 69);
@@ -69,10 +74,15 @@ public class StructureMapAtasIndicator : Indicator
 	private readonly List<EqualLevel> _equalLevels = new();
 	private readonly List<MtfLevel> _mtfLevels = new();
 	private readonly List<PremiumDiscountZone> _premiumDiscountZones = new();
-	private readonly HashSet<string> _createdStructureKeys = new();
-	private readonly HashSet<string> _createdOrderBlockKeys = new();
-	private readonly HashSet<string> _createdFvgKeys = new();
-	private readonly HashSet<string> _createdEqualKeys = new();
+	private readonly BoundedKeySet _createdStructureKeys = new(2048);
+	private readonly BoundedKeySet _createdOrderBlockKeys = new(1024);
+	private readonly BoundedKeySet _createdFvgKeys = new(1024);
+	private readonly BoundedKeySet _createdEqualKeys = new(1024);
+	private readonly ConcurrentDictionary<FontCacheKey, RenderFont> _fontCache = new();
+	private readonly ConcurrentDictionary<PenCacheKey, RenderPen> _penCache = new();
+	private RenderSnapshot _renderSnapshot = RenderSnapshot.Empty;
+	private long _nextRenderRefreshTick;
+	private int _lastPublishedBar = -1;
 
 	private readonly RenderStringFormat _centerFormat = new()
 	{
@@ -202,7 +212,9 @@ public class StructureMapAtasIndicator : Indicator
 		DrawAbovePrice = true;
 		EnableCustomDrawing = true;
 		DataSeries[0] = _paintBars;
-		SubscribeToDrawingEvents(DrawingLayouts.Historical | DrawingLayouts.LatestBar | DrawingLayouts.Final);
+		// Historical redraws on new bars, chart moves and zoom changes. Intrabar
+		// refreshes are requested explicitly at a bounded rate from OnCalculate.
+		SubscribeToDrawingEvents(DrawingLayouts.Historical);
 	}
 
 	#region 参数区域
@@ -771,7 +783,7 @@ public class StructureMapAtasIndicator : Indicator
 	public bool ShowPremiumDiscountZones
 	{
 		get => _showPremiumDiscountZones;
-		set => SetAndRedraw(ref _showPremiumDiscountZones, value);
+		set => SetAndRecalculate(ref _showPremiumDiscountZones, value);
 	}
 
 	[Display(Name = "高估区颜色 / Premium Zone", GroupName = "08 PREMIUM & DISCOUNT ZONES / 高估折价区", Description = "当前结构区间上方高估区域颜色，通常不适合追多。TV原名：Premium Zone。建议：默认红色。", Order = 20)]
@@ -1044,6 +1056,63 @@ public class StructureMapAtasIndicator : Indicator
 		public Color Color { get; init; }
 	}
 
+	private sealed class RenderSnapshot
+	{
+		public static readonly RenderSnapshot Empty = new();
+
+		public StructureEvent[] StructureEvents { get; init; } = Array.Empty<StructureEvent>();
+		public SwingLabelEvent[] SwingLabels { get; init; } = Array.Empty<SwingLabelEvent>();
+		public OrderBlockZone[] InternalOrderBlocks { get; init; } = Array.Empty<OrderBlockZone>();
+		public OrderBlockZone[] SwingOrderBlocks { get; init; } = Array.Empty<OrderBlockZone>();
+		public FvgZone[] FairValueGaps { get; init; } = Array.Empty<FvgZone>();
+		public EqualLevel[] EqualLevels { get; init; } = Array.Empty<EqualLevel>();
+		public MtfLevel[] MtfLevels { get; init; } = Array.Empty<MtfLevel>();
+		public PremiumDiscountZone[] PremiumDiscountZones { get; init; } = Array.Empty<PremiumDiscountZone>();
+		public decimal TrailingTop { get; init; }
+		public decimal TrailingBottom { get; init; }
+		public bool HasTrailingTop { get; init; }
+		public bool HasTrailingBottom { get; init; }
+		public int LastTopBar { get; init; } = -1;
+		public int LastBottomBar { get; init; } = -1;
+		public int SwingTrendBias { get; init; }
+		public string LastSignal { get; init; } = "无";
+		public string CurrentPriceZone { get; init; } = "未确认";
+	}
+
+	private sealed class BoundedKeySet
+	{
+		private readonly int _capacity;
+		private readonly HashSet<string> _keys = new(StringComparer.Ordinal);
+		private readonly Queue<string> _insertionOrder = new();
+
+		public BoundedKeySet(int capacity)
+		{
+			_capacity = Math.Max(1, capacity);
+		}
+
+		public bool Add(string key)
+		{
+			if (!_keys.Add(key))
+				return false;
+
+			_insertionOrder.Enqueue(key);
+
+			while (_keys.Count > _capacity)
+				_keys.Remove(_insertionOrder.Dequeue());
+
+			return true;
+		}
+
+		public void Clear()
+		{
+			_keys.Clear();
+			_insertionOrder.Clear();
+		}
+	}
+
+	private readonly record struct FontCacheKey(string Family, int Points, FontStyle Style);
+	private readonly record struct PenCacheKey(int Argb, int Width);
+
 	#endregion
 
 	#region 状态变量区域
@@ -1081,14 +1150,20 @@ public class StructureMapAtasIndicator : Indicator
 		if (candle is null)
 			return;
 
-		UpdateSeriesCache(bar, candle.Open, candle.High, candle.Low, candle.Close, candle.Time);
+		var open = candle.Open;
+		var high = candle.High;
+		var low = candle.Low;
+		var close = candle.Close;
+		var time = candle.Time;
+
+		UpdateSeriesCache(bar, open, high, low, close, time);
 		UpdateTrendCandleColor(bar);
 
 		if (ShowStrongWeakHighLow || ShowPremiumDiscountZones)
 			UpdateTrailingExtremes(bar);
 
 		if (ShowFairValueGaps)
-			UpdateFvg(bar);
+			UpdateFvg(bar, high, low);
 
 		DetectSwingStructure(bar);
 		DetectInternalStructure(bar);
@@ -1096,21 +1171,24 @@ public class StructureMapAtasIndicator : Indicator
 		if (ShowEqualHighsLows)
 			DetectEqualHighLow(bar);
 
-		DetectBosChoch(bar);
+		DetectBosChoch(bar, open, high, low, close);
 		DetectOrderBlocks(bar);
 
 		if (ShowInternalOrderBlocks)
-			UpdateOrderBlocks(bar, StructureScope.Internal);
+			UpdateOrderBlocks(bar, StructureScope.Internal, high, low, close);
 
 		if (ShowSwingOrderBlocks)
-			UpdateOrderBlocks(bar, StructureScope.Swing);
+			UpdateOrderBlocks(bar, StructureScope.Swing, high, low, close);
 
 		if (ShowFairValueGaps)
-			DetectFvg(bar);
+			DetectFvg(bar, time, open, high, low, close);
 
 		UpdatePremiumDiscountZones(bar);
 		UpdateMtfLevels(bar);
 		UpdateDashboardPriceZone(bar);
+
+		if (bar >= CurrentBar - 1)
+			TryPublishRenderSnapshot(bar);
 	}
 
 	#endregion
@@ -1127,13 +1205,13 @@ public class StructureMapAtasIndicator : Indicator
 		DetectCurrentStructure(bar, SwingLength, false, false);
 	}
 
-	private void DetectBosChoch(int bar)
+	private void DetectBosChoch(int bar, decimal open, decimal high, decimal low, decimal close)
 	{
 		if (ShowInternalStructure || ShowInternalOrderBlocks || ShowTrendCandles)
-			DetectBosChoch(bar, true);
+			DetectBosChoch(bar, true, open, high, low, close);
 
 		if (ShowSwingStructure || ShowSwingOrderBlocks || ShowStrongWeakHighLow)
-			DetectBosChoch(bar, false);
+			DetectBosChoch(bar, false, open, high, low, close);
 	}
 
 	private void DetectCurrentStructure(int bar, int size, bool equalHighLow, bool internalStructure)
@@ -1199,11 +1277,9 @@ public class StructureMapAtasIndicator : Indicator
 		}
 	}
 
-	private void DetectBosChoch(int bar, bool internalStructure)
+	private void DetectBosChoch(int bar, bool internalStructure, decimal open, decimal high, decimal low, decimal close)
 	{
-		var candle = GetCandle(bar);
-
-		if (candle is null || bar <= 0)
+		if (bar <= 0)
 			return;
 
 		var highPivot = internalStructure ? _internalHigh : _swingHigh;
@@ -1214,8 +1290,8 @@ public class StructureMapAtasIndicator : Indicator
 
 		if (internalStructure)
 		{
-			var upperWickLike = candle.High - Math.Max(candle.Close, candle.Open);
-			var sourceConfluenceLower = Math.Min(candle.Close, candle.Open - candle.Low);
+			var upperWickLike = high - Math.Max(close, open);
+			var sourceConfluenceLower = Math.Min(close, open - low);
 			var bullishBar = upperWickLike > sourceConfluenceLower;
 			var bearishBar = upperWickLike < sourceConfluenceLower;
 
@@ -1276,19 +1352,8 @@ public class StructureMapAtasIndicator : Indicator
 		TrimOrderBlocks(_swingOrderBlocks);
 	}
 
-	private void UpdateOrderBlocks(int bar)
+	private void UpdateOrderBlocks(int bar, StructureScope scope, decimal high, decimal low, decimal close)
 	{
-		UpdateOrderBlocks(bar, StructureScope.Internal);
-		UpdateOrderBlocks(bar, StructureScope.Swing);
-	}
-
-	private void UpdateOrderBlocks(int bar, StructureScope scope)
-	{
-		var candle = GetCandle(bar);
-
-		if (candle is null)
-			return;
-
 		var blocks = scope == StructureScope.Internal ? _internalOrderBlocks : _swingOrderBlocks;
 
 		for (var i = blocks.Count - 1; i >= 0; i--)
@@ -1298,8 +1363,8 @@ public class StructureMapAtasIndicator : Indicator
 			if (block.Mitigated)
 				continue;
 
-			var bearishSource = OrderBlockMitigationMethod == MitigationMethod.Close ? candle.Close : candle.High;
-			var bullishSource = OrderBlockMitigationMethod == MitigationMethod.Close ? candle.Close : candle.Low;
+			var bearishSource = OrderBlockMitigationMethod == MitigationMethod.Close ? close : high;
+			var bullishSource = OrderBlockMitigationMethod == MitigationMethod.Close ? close : low;
 			var crossed =
 				block.Bias == Bias.Bearish && bearishSource > block.BarHigh
 				|| block.Bias == Bias.Bullish && bullishSource < block.BarLow;
@@ -1388,32 +1453,27 @@ public class StructureMapAtasIndicator : Indicator
 
 	#region FVG函数
 
-	private void DetectFvg(int bar)
+	private void DetectFvg(int bar, DateTime time, decimal open, decimal high, decimal low, decimal close)
 	{
 		if (!ShowFairValueGaps || bar < 2)
 			return;
 
-		var candle = GetCandle(bar);
-
-		if (candle is null)
-			return;
-
-		var bucket = GetTimeframeBucket(candle.Time, FairValueGapsTimeframe);
+		var bucket = GetTimeframeBucket(time, FairValueGapsTimeframe);
 
 		if (!_hasCurrentFvgBar)
 		{
-			StartCurrentFvgBar(bucket, bar, candle.Open, candle.High, candle.Low, candle.Close);
+			StartCurrentFvgBar(bucket, bar, open, high, low, close);
 			return;
 		}
 
 		if (bucket == _currentFvgBucket)
 		{
-			UpdateCurrentFvgBar(bar, candle.High, candle.Low, candle.Close);
+			UpdateCurrentFvgBar(bar, high, low, close);
 			return;
 		}
 
 		var previousAggregatedBar = _currentFvgBar;
-		StartCurrentFvgBar(bucket, bar, candle.Open, candle.High, candle.Low, candle.Close);
+		StartCurrentFvgBar(bucket, bar, open, high, low, close);
 
 		if (!_completedFvgBars.TryAdd(previousAggregatedBar))
 			return;
@@ -1456,13 +1516,8 @@ public class StructureMapAtasIndicator : Indicator
 
 	private readonly CompletedFvgBars _completedFvgBars = new();
 
-	private void UpdateFvg(int bar)
+	private void UpdateFvg(int bar, decimal high, decimal low)
 	{
-		var candle = GetCandle(bar);
-
-		if (candle is null)
-			return;
-
 		for (var i = _fairValueGaps.Count - 1; i >= 0; i--)
 		{
 			var gap = _fairValueGaps[i];
@@ -1471,8 +1526,8 @@ public class StructureMapAtasIndicator : Indicator
 				continue;
 
 			var mitigated =
-				gap.Bias == Bias.Bullish && candle.Low < gap.Bottom
-				|| gap.Bias == Bias.Bearish && candle.High > gap.Top;
+				gap.Bias == Bias.Bullish && low < gap.Bottom
+				|| gap.Bias == Bias.Bearish && high > gap.Top;
 
 			if (!mitigated)
 				continue;
@@ -1572,6 +1627,9 @@ public class StructureMapAtasIndicator : Indicator
 	{
 		_premiumDiscountZones.Clear();
 
+		if (!ShowPremiumDiscountZones)
+			return;
+
 		if (!_trailing.HasTop || !_trailing.HasBottom || _trailing.Top <= _trailing.Bottom)
 			return;
 
@@ -1619,29 +1677,31 @@ public class StructureMapAtasIndicator : Indicator
 		if (ChartInfo?.PriceChartContainer is null || CurrentBar <= 0)
 			return;
 
-		DrawPremiumDiscount(context);
-		DrawOrderBlocks(context);
-		DrawFvgs(context);
-		DrawEqualLevels(context);
-		DrawStructureLabels(context);
-		DrawStrongWeakLevels(context);
-		DrawMtfLevels(context);
+		var snapshot = Volatile.Read(ref _renderSnapshot);
+		DrawPremiumDiscount(context, snapshot.PremiumDiscountZones);
+		DrawOrderBlocks(context, snapshot);
+		DrawFvgs(context, snapshot.FairValueGaps);
+		DrawEqualLevels(context, snapshot.EqualLevels);
+		DrawStructureLabels(context, snapshot.StructureEvents, snapshot.SwingLabels);
+		DrawStrongWeakLevels(context, snapshot);
+		DrawMtfLevels(context, snapshot.MtfLevels);
 
 		if (ShowDashboard)
-			DrawDashboard(context);
+			DrawDashboard(context, snapshot);
 	}
 
-	private void DrawStructureLabels(RenderContext context)
+	private void DrawStructureLabels(RenderContext context, StructureEvent[] structureEvents, SwingLabelEvent[] swingLabels)
 	{
 		var (first, last) = VisibleRange();
 		var minBar = ShowRecentObjectsOnly ? Math.Max(first, last - RecentObjectBars) : first;
-		var events = _structureEvents
-			.Where(x => x.EndBar >= minBar && x.StartBar <= last)
-			.Take(MaxStructureEvents)
-			.Reverse();
 
-		foreach (var structureEvent in events)
-			DrawStructureEvent(context, structureEvent);
+		for (var i = structureEvents.Length - 1; i >= 0; i--)
+		{
+			var structureEvent = structureEvents[i];
+
+			if (structureEvent.EndBar >= minBar && structureEvent.StartBar <= last)
+				DrawStructureEvent(context, structureEvent);
+		}
 
 		if (!ShowSwingPoints)
 			return;
@@ -1649,23 +1709,44 @@ public class StructureMapAtasIndicator : Indicator
 		var topLanes = new Dictionary<int, int>();
 		var bottomLanes = new Dictionary<int, int>();
 
-		foreach (var label in _swingLabels.Where(x => x.Bar >= minBar && x.Bar <= last).Take(MaxStructureEvents).Reverse())
-			DrawSmallPriceLabel(context, label.Text, label.Bar, label.Price, label.Above, label.Color, label.Above ? topLanes : bottomLanes, GetFont(SwingLabelSize));
+		var selected = 0;
+		var lastSelectedIndex = -1;
+
+		for (var i = 0; i < swingLabels.Length && selected < MaxStructureEvents; i++)
+		{
+			if (swingLabels[i].Bar < minBar || swingLabels[i].Bar > last)
+				continue;
+
+			selected++;
+			lastSelectedIndex = i;
+		}
+
+		var font = GetFont(SwingLabelSize);
+
+		for (var i = lastSelectedIndex; i >= 0; i--)
+		{
+			var label = swingLabels[i];
+
+			if (label.Bar < minBar || label.Bar > last)
+				continue;
+
+			DrawSmallPriceLabel(context, label.Text, label.Bar, label.Price, label.Above, label.Color, label.Above ? topLanes : bottomLanes, font);
+		}
 	}
 
-	private void DrawOrderBlocks(RenderContext context)
+	private void DrawOrderBlocks(RenderContext context, RenderSnapshot snapshot)
 	{
 		if (!ShowOrderBlocks)
 			return;
 
 		if (ShowInternalOrderBlocks)
-			DrawOrderBlocks(context, _internalOrderBlocks, InternalOrderBlocksSize);
+			DrawOrderBlocks(context, snapshot.InternalOrderBlocks, InternalOrderBlocksSize);
 
 		if (ShowSwingOrderBlocks)
-			DrawOrderBlocks(context, _swingOrderBlocks, SwingOrderBlocksSize);
+			DrawOrderBlocks(context, snapshot.SwingOrderBlocks, SwingOrderBlocksSize);
 	}
 
-	private void DrawFvgs(RenderContext context)
+	private void DrawFvgs(RenderContext context, FvgZone[] fairValueGaps)
 	{
 		if (!ShowFairValueGaps)
 			return;
@@ -1674,7 +1755,7 @@ public class StructureMapAtasIndicator : Indicator
 		var minBar = ShowRecentObjectsOnly ? Math.Max(first, last - RecentObjectBars) : first;
 		var rendered = 0;
 
-		foreach (var gap in _fairValueGaps)
+		foreach (var gap in fairValueGaps)
 		{
 			if (rendered >= MaxFairValueGapCount)
 				break;
@@ -1689,7 +1770,7 @@ public class StructureMapAtasIndicator : Indicator
 		}
 	}
 
-	private void DrawEqualLevels(RenderContext context)
+	private void DrawEqualLevels(RenderContext context, EqualLevel[] equalLevels)
 	{
 		if (!ShowEqualHighsLows)
 			return;
@@ -1698,9 +1779,9 @@ public class StructureMapAtasIndicator : Indicator
 		var minBar = ShowRecentObjectsOnly ? Math.Max(first, last - RecentObjectBars) : first;
 		var rendered = 0;
 
-		foreach (var level in _equalLevels)
+		foreach (var level in equalLevels)
 		{
-			if (rendered >= MaxRenderedObjectsHardLimit)
+			if (rendered >= MaxRenderedEqualLevels)
 				break;
 
 			if (level.EndBar < minBar || level.StartBar > last)
@@ -1711,15 +1792,15 @@ public class StructureMapAtasIndicator : Indicator
 		}
 	}
 
-	private void DrawPremiumDiscount(RenderContext context)
+	private void DrawPremiumDiscount(RenderContext context, PremiumDiscountZone[] premiumDiscountZones)
 	{
-		if (!ShowPremiumDiscountZones || _premiumDiscountZones.Count == 0)
+		if (!ShowPremiumDiscountZones || premiumDiscountZones.Length == 0)
 			return;
 
 		var (_, last) = VisibleRange();
 		var endBar = Math.Max(last, CurrentBar - 1);
 
-		foreach (var zone in _premiumDiscountZones)
+		foreach (var zone in premiumDiscountZones)
 		{
 			var x1 = GetXByBarProjected(zone.StartBar);
 			var x2 = GetXByBarProjected(endBar);
@@ -1744,12 +1825,12 @@ public class StructureMapAtasIndicator : Indicator
 		}
 	}
 
-	private void DrawDashboard(RenderContext context)
+	private void DrawDashboard(RenderContext context, RenderSnapshot snapshot)
 	{
 		var region = ChartInfo.PriceChartContainer.Region;
 		var font = GetDashboardFont();
 		var lineHeight = Math.Max(18, DashboardFontSize + 8);
-		var lines = BuildDashboardLines();
+		var lines = BuildDashboardLines(snapshot);
 		var height = lineHeight * lines.Count + 14;
 		var width = Math.Min(DashboardWidth, Math.Max(180, region.Width - DashboardXOffset * 2));
 		var x = Math.Max(4, region.Width - width - DashboardXOffset);
@@ -1757,7 +1838,7 @@ public class StructureMapAtasIndicator : Indicator
 		var panel = new Rectangle(x, y, width, height);
 
 		context.FillRectangle(WithOpacity(Color.Black, DashboardOpacity), panel);
-		context.DrawRectangle(new RenderPen(WithOpacity(Color.White, 35), 1), panel);
+		context.DrawRectangle(GetPen(WithOpacity(Color.White, 35), 1), panel);
 
 		var textY = panel.Y + 7;
 
@@ -1776,7 +1857,7 @@ public class StructureMapAtasIndicator : Indicator
 		}
 	}
 
-	private void DrawOrderBlocks(RenderContext context, List<OrderBlockZone> blocks, int maxCount)
+	private void DrawOrderBlocks(RenderContext context, OrderBlockZone[] blocks, int maxCount)
 	{
 		var (first, last) = VisibleRange();
 		var minBar = ShowRecentObjectsOnly ? Math.Max(first, last - RecentObjectBars) : first;
@@ -1816,7 +1897,7 @@ public class StructureMapAtasIndicator : Indicator
 		context.FillRectangle(fill, rect);
 
 		if (OrderBlockBorderWidth > 0 && block.Scope == StructureScope.Swing)
-			context.DrawRectangle(new RenderPen(WithOpacity(sourceColor, 60), OrderBlockBorderWidth), rect);
+			context.DrawRectangle(GetPen(WithOpacity(sourceColor, 60), OrderBlockBorderWidth), rect);
 
 		var text = block.Bias == Bias.Bullish ? "看涨 OB" : "看跌 OB";
 		var font = GetFont(block.Scope == StructureScope.Internal ? LabelSizeOption.Tiny : LabelSizeOption.Small);
@@ -1845,8 +1926,8 @@ public class StructureMapAtasIndicator : Indicator
 
 		context.FillRectangle(fillColor, topHalf);
 		context.FillRectangle(fillColor, bottomHalf);
-		DrawStyledLine(context, new RenderPen(WithOpacity(baseColor, 65), 1), x1, yMid, x2, yMid, VisualLineStyle.Dotted);
-		context.DrawRectangle(new RenderPen(WithOpacity(baseColor, 45), 1), fullRect);
+		DrawStyledLine(context, GetPen(WithOpacity(baseColor, 65), 1), x1, yMid, x2, yMid, VisualLineStyle.Dotted);
+		context.DrawRectangle(GetPen(WithOpacity(baseColor, 45), 1), fullRect);
 
 		var text = gap.Bias == Bias.Bullish ? "看涨 FVG" : "看跌 FVG";
 		DrawCenteredZoneText(context, text, fullRect, GetFont(LabelSizeOption.Tiny), baseColor);
@@ -1859,7 +1940,7 @@ public class StructureMapAtasIndicator : Indicator
 		var y1 = ChartInfo.GetYByPrice(level.StartPrice, false);
 		var y2 = ChartInfo.GetYByPrice(level.EndPrice, false);
 		var color = level.IsHigh ? ResolveSwingBearColor() : ResolveSwingBullColor();
-		var pen = new RenderPen(color, Math.Max(1, LineWidth));
+		var pen = GetPen(color, Math.Max(1, LineWidth));
 
 		DrawStyledLine(context, pen, x1, y1, x2, y2, VisualLineStyle.Dotted);
 
@@ -1888,7 +1969,7 @@ public class StructureMapAtasIndicator : Indicator
 		}
 
 		var style = structureEvent.Scope == StructureScope.Internal ? VisualLineStyle.Dashed : VisualLineStyle.Solid;
-		var pen = new RenderPen(structureEvent.Color, Math.Max(1, LineWidth));
+		var pen = GetPen(structureEvent.Color, Math.Max(1, LineWidth));
 		DrawStyledLine(context, pen, left, y, right, y, style);
 
 		var text = StructureEventText(structureEvent.Direction, structureEvent.Tag);
@@ -1901,30 +1982,30 @@ public class StructureMapAtasIndicator : Indicator
 		context.DrawString(text, font, structureEvent.Color, rect);
 	}
 
-	private void DrawStrongWeakLevels(RenderContext context)
+	private void DrawStrongWeakLevels(RenderContext context, RenderSnapshot snapshot)
 	{
-		if (!ShowStrongWeakHighLow || !_trailing.HasTop || !_trailing.HasBottom)
+		if (!ShowStrongWeakHighLow || !snapshot.HasTrailingTop || !snapshot.HasTrailingBottom)
 			return;
 
 		var (_, last) = VisibleRange();
 		var rightBar = Math.Max(last, CurrentBar - 1);
 
-		if (_trailing.LastTopBar >= 0)
+		if (snapshot.LastTopBar >= 0)
 		{
-			var text = _swingTrendBias == (int)Bias.Bearish ? "强高点 Strong High" : "弱高点 Weak High";
-			DrawRightExtendedLevel(context, _trailing.Top, _trailing.LastTopBar, rightBar, text, ResolveSwingBearColor(), true);
+			var text = snapshot.SwingTrendBias == (int)Bias.Bearish ? "强高点 Strong High" : "弱高点 Weak High";
+			DrawRightExtendedLevel(context, snapshot.TrailingTop, snapshot.LastTopBar, rightBar, text, ResolveSwingBearColor(), true);
 		}
 
-		if (_trailing.LastBottomBar >= 0)
+		if (snapshot.LastBottomBar >= 0)
 		{
-			var text = _swingTrendBias == (int)Bias.Bullish ? "强低点 Strong Low" : "弱低点 Weak Low";
-			DrawRightExtendedLevel(context, _trailing.Bottom, _trailing.LastBottomBar, rightBar, text, ResolveSwingBullColor(), false);
+			var text = snapshot.SwingTrendBias == (int)Bias.Bullish ? "强低点 Strong Low" : "弱低点 Weak Low";
+			DrawRightExtendedLevel(context, snapshot.TrailingBottom, snapshot.LastBottomBar, rightBar, text, ResolveSwingBullColor(), false);
 		}
 	}
 
-	private void DrawMtfLevels(RenderContext context)
+	private void DrawMtfLevels(RenderContext context, MtfLevel[] mtfLevels)
 	{
-		foreach (var level in _mtfLevels)
+		foreach (var level in mtfLevels)
 			DrawRightExtendedLevel(context, level.Price, level.StartBar, Math.Max(CurrentBar - 1, LastVisibleBarNumber), level.Label, level.Color, level.IsHigh, level.Style);
 	}
 
@@ -1932,8 +2013,107 @@ public class StructureMapAtasIndicator : Indicator
 
 	#region 工具函数
 
+	private void PublishRenderSnapshot()
+	{
+		var snapshot = new RenderSnapshot
+		{
+			StructureEvents = ShowInternalStructure || ShowSwingStructure ? _structureEvents.ToArray() : Array.Empty<StructureEvent>(),
+			SwingLabels = ShowSwingPoints ? _swingLabels.ToArray() : Array.Empty<SwingLabelEvent>(),
+			InternalOrderBlocks = ShowInternalOrderBlocks ? CloneOrderBlocks(_internalOrderBlocks) : Array.Empty<OrderBlockZone>(),
+			SwingOrderBlocks = ShowSwingOrderBlocks ? CloneOrderBlocks(_swingOrderBlocks) : Array.Empty<OrderBlockZone>(),
+			FairValueGaps = ShowFairValueGaps ? CloneFvgs(_fairValueGaps) : Array.Empty<FvgZone>(),
+			EqualLevels = ShowEqualHighsLows ? _equalLevels.ToArray() : Array.Empty<EqualLevel>(),
+			MtfLevels = _mtfLevels.ToArray(),
+			PremiumDiscountZones = ShowPremiumDiscountZones ? _premiumDiscountZones.ToArray() : Array.Empty<PremiumDiscountZone>(),
+			TrailingTop = _trailing.Top,
+			TrailingBottom = _trailing.Bottom,
+			HasTrailingTop = _trailing.HasTop,
+			HasTrailingBottom = _trailing.HasBottom,
+			LastTopBar = _trailing.LastTopBar,
+			LastBottomBar = _trailing.LastBottomBar,
+			SwingTrendBias = _swingTrendBias,
+			LastSignal = _lastSignal,
+			CurrentPriceZone = _currentPriceZone
+		};
+
+		Volatile.Write(ref _renderSnapshot, snapshot);
+	}
+
+	private void TryPublishRenderSnapshot(int bar)
+	{
+		var now = Environment.TickCount64;
+		var newBar = bar != _lastPublishedBar;
+
+		if (!newBar && now < _nextRenderRefreshTick)
+			return;
+
+		PublishRenderSnapshot();
+		_lastPublishedBar = bar;
+		_nextRenderRefreshTick = now + RenderRefreshIntervalMilliseconds;
+		RedrawChart();
+	}
+
+	private static OrderBlockZone[] CloneOrderBlocks(List<OrderBlockZone> source)
+	{
+		if (source.Count == 0)
+			return Array.Empty<OrderBlockZone>();
+
+		var result = new OrderBlockZone[source.Count];
+
+		for (var i = 0; i < source.Count; i++)
+			result[i] = CloneOrderBlock(source[i]);
+
+		return result;
+	}
+
+	private static FvgZone[] CloneFvgs(List<FvgZone> source)
+	{
+		if (source.Count == 0)
+			return Array.Empty<FvgZone>();
+
+		var result = new FvgZone[source.Count];
+
+		for (var i = 0; i < source.Count; i++)
+			result[i] = CloneFvg(source[i]);
+
+		return result;
+	}
+
+	private static OrderBlockZone CloneOrderBlock(OrderBlockZone source)
+	{
+		return new OrderBlockZone
+		{
+			BarHigh = source.BarHigh,
+			BarLow = source.BarLow,
+			StartBar = source.StartBar,
+			CreatedBar = source.CreatedBar,
+			Bias = source.Bias,
+			Scope = source.Scope,
+			Mitigated = source.Mitigated,
+			MitigatedBar = source.MitigatedBar
+		};
+	}
+
+	private static FvgZone CloneFvg(FvgZone source)
+	{
+		return new FvgZone
+		{
+			Top = source.Top,
+			Bottom = source.Bottom,
+			StartBar = source.StartBar,
+			EndBar = source.EndBar,
+			CreatedBar = source.CreatedBar,
+			Bias = source.Bias,
+			Mitigated = source.Mitigated,
+			MitigatedBar = source.MitigatedBar
+		};
+	}
+
 	private void ResetState()
 	{
+		Volatile.Write(ref _renderSnapshot, RenderSnapshot.Empty);
+		_lastPublishedBar = -1;
+		_nextRenderRefreshTick = 0;
 		_opens.Clear();
 		_highs.Clear();
 		_lows.Clear();
@@ -2443,41 +2623,41 @@ public class StructureMapAtasIndicator : Indicator
 			_currentPriceZone = "区间中部";
 	}
 
-	private List<DashboardLine> BuildDashboardLines()
+	private List<DashboardLine> BuildDashboardLines(RenderSnapshot snapshot)
 	{
-		var structureKind = _swingTrendBias switch
+		var structureKind = snapshot.SwingTrendBias switch
 		{
 			(int)Bias.Bullish => DashboardLineKind.Bullish,
 			(int)Bias.Bearish => DashboardLineKind.Bearish,
 			_ => DashboardLineKind.Warning
 		};
-		var structureText = _swingTrendBias switch
+		var structureText = snapshot.SwingTrendBias switch
 		{
 			(int)Bias.Bullish => "看涨",
 			(int)Bias.Bearish => "看跌",
 			_ => "震荡"
 		};
-		var activeObCount = _internalOrderBlocks.Count(x => !x.Mitigated) + _swingOrderBlocks.Count(x => !x.Mitigated);
-		var activeFvgCount = _fairValueGaps.Count(x => !x.Mitigated);
-		var advice = ResolveChasingAdvice();
+		var activeObCount = snapshot.InternalOrderBlocks.Count(x => !x.Mitigated) + snapshot.SwingOrderBlocks.Count(x => !x.Mitigated);
+		var activeFvgCount = snapshot.FairValueGaps.Count(x => !x.Mitigated);
+		var advice = ResolveChasingAdvice(snapshot);
 
 		return new List<DashboardLine>
 		{
 			new($"当前结构: {structureText}", structureKind),
-			new($"最近信号: {_lastSignal}", ResolveSignalKind(_lastSignal)),
-			new($"所在区域: {_currentPriceZone}", DashboardLineKind.Default),
+			new($"最近信号: {snapshot.LastSignal}", ResolveSignalKind(snapshot.LastSignal)),
+			new($"所在区域: {snapshot.CurrentPriceZone}", DashboardLineKind.Default),
 			new($"追单建议: {advice}", advice == "谨慎追单" ? DashboardLineKind.Warning : DashboardLineKind.Default),
 			new($"OB数量: {activeObCount}", DashboardLineKind.Default),
 			new($"FVG数量: {activeFvgCount}", DashboardLineKind.Default)
 		};
 	}
 
-	private string ResolveChasingAdvice()
+	private string ResolveChasingAdvice(RenderSnapshot snapshot)
 	{
-		var hasFreshObOrFvg = _internalOrderBlocks.Any(x => !x.Mitigated) || _swingOrderBlocks.Any(x => !x.Mitigated) || _fairValueGaps.Any(x => !x.Mitigated);
+		var hasFreshObOrFvg = snapshot.InternalOrderBlocks.Any(x => !x.Mitigated) || snapshot.SwingOrderBlocks.Any(x => !x.Mitigated) || snapshot.FairValueGaps.Any(x => !x.Mitigated);
 
-		if (_swingTrendBias == (int)Bias.Bullish && _currentPriceZone.StartsWith("Premium", StringComparison.Ordinal)
-			|| _swingTrendBias == (int)Bias.Bearish && _currentPriceZone.StartsWith("Discount", StringComparison.Ordinal))
+		if (snapshot.SwingTrendBias == (int)Bias.Bullish && snapshot.CurrentPriceZone.StartsWith("Premium", StringComparison.Ordinal)
+			|| snapshot.SwingTrendBias == (int)Bias.Bearish && snapshot.CurrentPriceZone.StartsWith("Discount", StringComparison.Ordinal))
 			return "谨慎追单";
 
 		if (hasFreshObOrFvg)
@@ -2521,7 +2701,7 @@ public class StructureMapAtasIndicator : Indicator
 		var x1 = GetXByBarProjected(Math.Max(0, startBar));
 		var x2 = GetXByBarProjected(Math.Max(startBar + 1, endBar));
 		var y = ChartInfo.GetYByPrice(price, false);
-		var pen = new RenderPen(color, Math.Max(1, LineWidth));
+		var pen = GetPen(color, Math.Max(1, LineWidth));
 
 		DrawStyledLine(context, pen, x1, y, x2, y, style);
 
@@ -2576,29 +2756,76 @@ public class StructureMapAtasIndicator : Indicator
 			return;
 		}
 
-		var dx = x2 - x1;
-		var dy = y2 - y1;
+		var startX = (double)x1;
+		var startY = (double)y1;
+		var endX = (double)x2;
+		var endY = (double)y2;
+		var chartWidth = ChartInfo?.PriceChartContainer?.Region.Width ?? 0;
+
+		if (chartWidth > 0 && !ClipLineToXRange(ref startX, ref startY, ref endX, ref endY, -8, chartWidth + 8))
+			return;
+
+		var dx = endX - startX;
+		var dy = endY - startY;
 		var length = Math.Sqrt(dx * dx + dy * dy);
 
 		if (length <= 1)
 		{
-			context.DrawLine(pen, x1, y1, x2, y2);
+			context.DrawLine(pen, (int)Math.Round(startX), (int)Math.Round(startY), (int)Math.Round(endX), (int)Math.Round(endY));
 			return;
 		}
 
 		var dash = style == VisualLineStyle.Dotted ? 2.0 : 9.0;
 		var gap = style == VisualLineStyle.Dotted ? 5.0 : 6.0;
 		var step = dash + gap;
+		var segmentCount = (int)Math.Ceiling(length / step);
+
+		if (segmentCount > MaxStyledLineSegments)
+		{
+			var scale = (double)segmentCount / MaxStyledLineSegments;
+			dash *= scale;
+			gap *= scale;
+			step = dash + gap;
+		}
 
 		for (var distance = 0.0; distance < length; distance += step)
 		{
 			var segmentEnd = Math.Min(distance + dash, length);
-			var sx = x1 + dx * distance / length;
-			var sy = y1 + dy * distance / length;
-			var ex = x1 + dx * segmentEnd / length;
-			var ey = y1 + dy * segmentEnd / length;
+			var sx = startX + dx * distance / length;
+			var sy = startY + dy * distance / length;
+			var ex = startX + dx * segmentEnd / length;
+			var ey = startY + dy * segmentEnd / length;
 			context.DrawLine(pen, (int)Math.Round(sx), (int)Math.Round(sy), (int)Math.Round(ex), (int)Math.Round(ey));
 		}
+	}
+
+	private static bool ClipLineToXRange(ref double x1, ref double y1, ref double x2, ref double y2, double minX, double maxX)
+	{
+		var dx = x2 - x1;
+
+		if (Math.Abs(dx) < double.Epsilon)
+			return x1 >= minX && x1 <= maxX;
+
+		var enter = (minX - x1) / dx;
+		var exit = (maxX - x1) / dx;
+
+		if (enter > exit)
+			(enter, exit) = (exit, enter);
+
+		var start = Math.Max(0d, enter);
+		var end = Math.Min(1d, exit);
+
+		if (start > end)
+			return false;
+
+		var originalX = x1;
+		var originalY = y1;
+		var dy = y2 - y1;
+		x1 = originalX + dx * start;
+		y1 = originalY + dy * start;
+		x2 = originalX + dx * end;
+		y2 = originalY + dy * end;
+		return true;
 	}
 
 	private (int First, int Last) VisibleRange()
@@ -2650,7 +2877,7 @@ public class StructureMapAtasIndicator : Indicator
 
 	private RenderFont GetDashboardFont()
 	{
-		return new RenderFont(FontFamily, DashboardFontSize, FontStyle.Regular, GraphicsUnit.Point, 204);
+		return GetCachedFont(FontStyle.Regular, DashboardFontSize);
 	}
 
 	private RenderFont GetFont(LabelSizeOption size)
@@ -2662,7 +2889,23 @@ public class StructureMapAtasIndicator : Indicator
 			_ => Math.Max(9, DashboardFontSize + 1)
 		};
 
-		return new RenderFont(FontFamily, points, FontStyle.Bold, GraphicsUnit.Point, 204);
+		return GetCachedFont(FontStyle.Bold, points);
+	}
+
+	private RenderFont GetCachedFont(FontStyle style, int points)
+	{
+		var key = new FontCacheKey(FontFamily, points, style);
+
+		if (_fontCache.Count > 64)
+			_fontCache.Clear();
+
+		return _fontCache.GetOrAdd(key, static item => new RenderFont(item.Family, item.Points, item.Style, GraphicsUnit.Point, 204));
+	}
+
+	private RenderPen GetPen(Color color, int width)
+	{
+		var key = new PenCacheKey(color.ToArgb(), Math.Max(1, width));
+		return _penCache.GetOrAdd(key, static item => new RenderPen(Color.FromArgb(item.Argb), item.Width));
 	}
 
 	private Color ResolveStructureColor(StructureScope scope, Bias direction)
