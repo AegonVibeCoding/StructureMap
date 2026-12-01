@@ -13,6 +13,7 @@
 
   <ItemGroup>
     <Compile Include="StructureMapAtasIndicator.cs" />
+    <Compile Include="SwingVolumeProfile.cs" />
   </ItemGroup>
 
   <ItemGroup>

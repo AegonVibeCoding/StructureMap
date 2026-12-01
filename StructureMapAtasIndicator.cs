@@ -36,6 +36,9 @@ public class StructureMapAtasIndicator : Indicator
 	private static readonly Color SourceRed = Color.FromArgb(255, 242, 54, 69);
 	private static readonly Color SourceBlue = Color.FromArgb(255, 33, 87, 243);
 	private static readonly Color SourceGray = Color.FromArgb(255, 135, 139, 148);
+	private const string ProfileAppearanceGroup = "08A VOLUME PROFILE / VP 外观";
+	private static readonly Color ProfileGuide = Color.FromArgb(74, 147, 166, 186);
+	private static readonly Color ProfileLabelBackground = Color.FromArgb(235, 24, 30, 42);
 	private static readonly Color MonoBullish = Color.FromArgb(255, 178, 181, 190);
 	private static readonly Color MonoBearish = Color.FromArgb(255, 93, 96, 107);
 
@@ -81,6 +84,10 @@ public class StructureMapAtasIndicator : Indicator
 	private readonly ConcurrentDictionary<FontCacheKey, RenderFont> _fontCache = new();
 	private readonly ConcurrentDictionary<PenCacheKey, RenderPen> _penCache = new();
 	private RenderSnapshot _renderSnapshot = RenderSnapshot.Empty;
+	private readonly SwingVolumeProfile _swingVolumeProfile = new();
+	private ProfileSnapshot _profileSnapshot;
+	private int _profileStartBar = -1;
+	private int _profileLastClosedBar = -1;
 	private long _nextRenderRefreshTick;
 	private int _lastPublishedBar = -1;
 
@@ -189,6 +196,21 @@ public class StructureMapAtasIndicator : Indicator
 	private Color _monthlyLevelsColor = SourceBlue;
 
 	private bool _showPremiumDiscountZones;
+	private bool _showSwingVolumeProfile;
+	private int _profileWidthPercent = 16;
+	private int _profileRowLimit = 160;
+	private int _profileOpacity = 65;
+	private int _profileRowGap;
+	private Color _profileColor = Color.FromArgb(73, 133, 196);
+	private bool _profileUseZoneColors;
+	private VolumeProfilePlacement _profilePlacement = VolumeProfilePlacement.AfterLastCandle;
+	private bool _profileExtendPocLeft = true;
+	private bool _profileShowPocLabel = true;
+	private bool _profileHighlightPoc = true;
+	private Color _profilePocColor = Color.FromArgb(248, 193, 76);
+	private int _profilePocLineWidth = 1;
+	private VisualLineStyle _profilePocLineStyle = VisualLineStyle.Solid;
+	private bool ShowSwingZones => ShowPremiumDiscountZones || ShowSwingVolumeProfile;
 	private Color _premiumZoneColor = SourceRed;
 	private Color _equilibriumZoneColor = SourceGray;
 	private Color _discountZoneColor = SourceGreen;
@@ -786,6 +808,109 @@ public class StructureMapAtasIndicator : Indicator
 		set => SetAndRecalculate(ref _showPremiumDiscountZones, value);
 	}
 
+	[Display(Name = "显示 Swing 成交量分布 / VP", GroupName = "08 PREMIUM & DISCOUNT ZONES / 高估折价区", Description = "在高估折价区右侧绘制已收盘K线的逐价成交量，并标出 POC。开启时同时显示高估折价区。", Order = 15)]
+	public bool ShowSwingVolumeProfile
+	{
+		get => _showSwingVolumeProfile;
+		set => SetAndRecalculate(ref _showSwingVolumeProfile, value);
+	}
+
+	[Display(Name = "VP 位置", GroupName = ProfileAppearanceGroup, Order = 10)]
+	public VolumeProfilePlacement ProfilePlacement
+	{
+		get => _profilePlacement;
+		set => SetAndRedraw(ref _profilePlacement, value);
+	}
+
+	[Range(5, 35)]
+	[Display(Name = "柱宽（图表宽度 %）", GroupName = ProfileAppearanceGroup, Order = 20)]
+	public int ProfileWidthPercent
+	{
+		get => _profileWidthPercent;
+		set => SetAndRedraw(ref _profileWidthPercent, Clamp(value, 5, 35));
+	}
+
+	[Range(SwingVolumeProfile.MinimumRows, SwingVolumeProfile.MaximumRows)]
+	[Display(Name = "最多价位行数", GroupName = ProfileAppearanceGroup, Description = "按实际 Tick 划分价位。区间较宽时自动合并相邻价位。", Order = 30)]
+	public int ProfileRowLimit
+	{
+		get => _profileRowLimit;
+		set => SetAndRecalculate(ref _profileRowLimit, Clamp(value, SwingVolumeProfile.MinimumRows, SwingVolumeProfile.MaximumRows));
+	}
+
+	[Range(0, 3)]
+	[Display(Name = "柱间距（像素）", GroupName = ProfileAppearanceGroup, Order = 40)]
+	public int ProfileRowGap
+	{
+		get => _profileRowGap;
+		set => SetAndRedraw(ref _profileRowGap, Clamp(value, 0, 3));
+	}
+
+	[Display(Name = "柱条颜色", GroupName = ProfileAppearanceGroup, Order = 50)]
+	public Color ProfileColor
+	{
+		get => _profileColor;
+		set => SetAndRedraw(ref _profileColor, value);
+	}
+
+	[Range(0, 100)]
+	[Display(Name = "柱条不透明度（%）", GroupName = ProfileAppearanceGroup, Order = 60)]
+	public int ProfileOpacity
+	{
+		get => _profileOpacity;
+		set => SetAndRedraw(ref _profileOpacity, Clamp(value, 0, 100));
+	}
+
+	[Display(Name = "沿用高估折价区配色", GroupName = ProfileAppearanceGroup, Order = 70)]
+	public bool ProfileUseZoneColors
+	{
+		get => _profileUseZoneColors;
+		set => SetAndRedraw(ref _profileUseZoneColors, value);
+	}
+
+	[Display(Name = "高亮 POC 所在行", GroupName = ProfileAppearanceGroup, Order = 80)]
+	public bool ProfileHighlightPoc
+	{
+		get => _profileHighlightPoc;
+		set => SetAndRedraw(ref _profileHighlightPoc, value);
+	}
+
+	[Display(Name = "POC 向左延伸至 Swing 起点", GroupName = ProfileAppearanceGroup, Order = 90)]
+	public bool ProfileExtendPocLeft
+	{
+		get => _profileExtendPocLeft;
+		set => SetAndRedraw(ref _profileExtendPocLeft, value);
+	}
+
+	[Display(Name = "显示 POC 价格标签", GroupName = ProfileAppearanceGroup, Order = 100)]
+	public bool ProfileShowPocLabel
+	{
+		get => _profileShowPocLabel;
+		set => SetAndRedraw(ref _profileShowPocLabel, value);
+	}
+
+	[Display(Name = "POC 颜色", GroupName = ProfileAppearanceGroup, Order = 110)]
+	public Color ProfilePocColor
+	{
+		get => _profilePocColor;
+		set => SetAndRedraw(ref _profilePocColor, value);
+	}
+
+	[Range(1, 5)]
+	[Display(Name = "POC 线宽", GroupName = ProfileAppearanceGroup, Order = 120)]
+	public int ProfilePocLineWidth
+	{
+		get => _profilePocLineWidth;
+		set => SetAndRedraw(ref _profilePocLineWidth, Clamp(value, 1, 5));
+	}
+
+	[Display(Name = "POC 线型", GroupName = ProfileAppearanceGroup, Order = 130)]
+	public VisualLineStyle ProfilePocLineStyle
+	{
+		get => _profilePocLineStyle;
+		set => SetAndRedraw(ref _profilePocLineStyle, value);
+	}
+
 	[Display(Name = "高估区颜色 / Premium Zone", GroupName = "08 PREMIUM & DISCOUNT ZONES / 高估折价区", Description = "当前结构区间上方高估区域颜色，通常不适合追多。TV原名：Premium Zone。建议：默认红色。", Order = 20)]
 	public Color PremiumZoneColor
 	{
@@ -1068,6 +1193,7 @@ public class StructureMapAtasIndicator : Indicator
 		public EqualLevel[] EqualLevels { get; init; } = Array.Empty<EqualLevel>();
 		public MtfLevel[] MtfLevels { get; init; } = Array.Empty<MtfLevel>();
 		public PremiumDiscountZone[] PremiumDiscountZones { get; init; } = Array.Empty<PremiumDiscountZone>();
+		public ProfileSnapshot VolumeProfile { get; init; }
 		public decimal TrailingTop { get; init; }
 		public decimal TrailingBottom { get; init; }
 		public bool HasTrailingTop { get; init; }
@@ -1159,7 +1285,7 @@ public class StructureMapAtasIndicator : Indicator
 		UpdateSeriesCache(bar, open, high, low, close, time);
 		UpdateTrendCandleColor(bar);
 
-		if (ShowStrongWeakHighLow || ShowPremiumDiscountZones)
+		if (ShowStrongWeakHighLow || ShowSwingZones)
 			UpdateTrailingExtremes(bar);
 
 		if (ShowFairValueGaps)
@@ -1627,7 +1753,7 @@ public class StructureMapAtasIndicator : Indicator
 	{
 		_premiumDiscountZones.Clear();
 
-		if (!ShowPremiumDiscountZones)
+		if (!ShowSwingZones)
 			return;
 
 		if (!_trailing.HasTop || !_trailing.HasBottom || _trailing.Top <= _trailing.Bottom)
@@ -1635,13 +1761,14 @@ public class StructureMapAtasIndicator : Indicator
 
 		var top = _trailing.Top;
 		var bottom = _trailing.Bottom;
+		var range = new ProfileRange(bottom, top);
 		var startBar = Math.Max(0, _trailing.BarIndex);
 
 		_premiumDiscountZones.Add(new PremiumDiscountZone
 		{
 			Text = "Premium 高估区",
 			Top = top,
-			Bottom = 0.95m * top + 0.05m * bottom,
+			Bottom = range.PremiumBottom,
 			LabelPrice = top,
 			StartBar = startBar,
 			Color = ResolvePremiumColor()
@@ -1650,8 +1777,8 @@ public class StructureMapAtasIndicator : Indicator
 		_premiumDiscountZones.Add(new PremiumDiscountZone
 		{
 			Text = "Equilibrium 均衡区",
-			Top = 0.525m * top + 0.475m * bottom,
-			Bottom = 0.525m * bottom + 0.475m * top,
+			Top = range.EquilibriumTop,
+			Bottom = range.EquilibriumBottom,
 			LabelPrice = (top + bottom) / 2m,
 			StartBar = startBar,
 			Color = EquilibriumZoneColor
@@ -1660,7 +1787,7 @@ public class StructureMapAtasIndicator : Indicator
 		_premiumDiscountZones.Add(new PremiumDiscountZone
 		{
 			Text = "Discount 折价区",
-			Top = 0.95m * bottom + 0.05m * top,
+			Top = range.DiscountTop,
 			Bottom = bottom,
 			LabelPrice = bottom,
 			StartBar = startBar,
@@ -1686,8 +1813,13 @@ public class StructureMapAtasIndicator : Indicator
 		DrawStrongWeakLevels(context, snapshot);
 		DrawMtfLevels(context, snapshot.MtfLevels);
 
-		if (ShowDashboard)
-			DrawDashboard(context, snapshot);
+		var dashboardLines = ShowDashboard ? BuildDashboardLines(snapshot) : null;
+		var dashboard = dashboardLines is null ? Rectangle.Empty : GetDashboardBounds(dashboardLines.Count);
+		if (ShowSwingVolumeProfile && snapshot.VolumeProfile is { } profile)
+			DrawSwingVolumeProfile(context, profile, snapshot.PremiumDiscountZones[0].StartBar, dashboard);
+
+		if (dashboardLines is not null)
+			DrawDashboard(context, dashboard, dashboardLines);
 	}
 
 	private void DrawStructureLabels(RenderContext context, StructureEvent[] structureEvents, SwingLabelEvent[] swingLabels)
@@ -1794,7 +1926,7 @@ public class StructureMapAtasIndicator : Indicator
 
 	private void DrawPremiumDiscount(RenderContext context, PremiumDiscountZone[] premiumDiscountZones)
 	{
-		if (!ShowPremiumDiscountZones || premiumDiscountZones.Length == 0)
+		if (!ShowSwingZones || premiumDiscountZones.Length == 0)
 			return;
 
 		var (_, last) = VisibleRange();
@@ -1825,17 +1957,152 @@ public class StructureMapAtasIndicator : Indicator
 		}
 	}
 
-	private void DrawDashboard(RenderContext context, RenderSnapshot snapshot)
+	private readonly record struct ProfilePixelRow(int Top, int Bottom, decimal Volume, ProfileBand Band, bool ContainsPoc);
+
+	private void DrawSwingVolumeProfile(RenderContext context, ProfileSnapshot profile, int startBar, Rectangle dashboard)
+	{
+		var (first, last) = VisibleRange();
+		if (last < startBar)
+			return;
+
+		var region = ChartInfo.PriceChartContainer.Region;
+		if (region.Width < 80 || region.Height < 22)
+			return;
+
+		var rangeTop = ChartInfo.GetYByPrice(profile.Range.High, false);
+		var rangeBottom = ChartInfo.GetYByPrice(profile.Range.Low, false);
+		if (rangeBottom < 0 || rangeTop >= region.Height)
+			return;
+
+		// Prefer the blank space immediately after the latest candle and leave room near the price axis.
+		var preferredWidth = Math.Max(1, region.Width * ProfileWidthPercent / 100);
+		var placeNearCandles = ProfilePlacement == VolumeProfilePlacement.AfterLastCandle;
+		var axisInset = placeNearCandles ? Clamp(region.Width * 5 / 100, 12, 50) : 8;
+		var rightLimit = region.Width - axisInset;
+		if (!dashboard.IsEmpty && dashboard.Left >= 64
+			&& rangeTop - 20 < dashboard.Bottom && rangeBottom + 20 > dashboard.Top)
+			rightLimit = Math.Min(rightLimit, dashboard.Left - 8);
+		if (rightLimit < 48)
+			return;
+
+		var latestX = GetXByBarProjected(CurrentBar - 1);
+		var latestIsVisible = last >= CurrentBar - 1;
+		var firstBlankX = placeNearCandles && latestIsVisible ? Clamp(latestX + 14, 4, rightLimit) : rightLimit;
+		var available = rightLimit - firstBlankX;
+		var useBlankSpace = available >= Math.Min(preferredWidth, 54);
+		var maxWidth = Math.Min(preferredWidth, useBlankSpace ? available : rightLimit - 4);
+		var right = useBlankSpace ? firstBlankX + maxWidth : rightLimit;
+
+		if (profile.Poc is not decimal poc)
+		{
+			DrawProfileLabel(context, "VP 暂无逐价成交量", right, Math.Max(0, rangeTop), ProfilePocColor);
+			return;
+		}
+
+		Span<ProfilePixelRow> rows = stackalloc ProfilePixelRow[profile.Rows.Length];
+		var rowCount = 0;
+		var maxRowVolume = profile.MaxRowVolume;
+		for (var i = profile.Rows.Length - 1; i >= 0; i--)
+		{
+			var row = profile.Rows[i];
+			if (row.Volume == 0)
+				continue;
+
+			var yTop = ChartInfo.GetYByPrice(row.High, false);
+			var yBottom = ChartInfo.GetYByPrice(row.Low, false);
+			if (yBottom < 0 || yTop >= region.Height)
+				continue;
+
+			yTop = Clamp(yTop, 0, region.Height - 1);
+			yBottom = Clamp(yBottom, yTop + 1, region.Height);
+			var containsPoc = poc >= row.Low && (poc < row.High || (i == profile.Rows.Length - 1 && poc == row.High));
+			var projected = new ProfilePixelRow(yTop, yBottom, row.Volume, row.Band, containsPoc);
+			if (rowCount > 0 && yTop < rows[rowCount - 1].Bottom)
+			{
+				// Aggregate subpixel bins at the same screen position so zooming out doesn't stack translucent bars.
+				var previous = rows[rowCount - 1];
+				projected = new ProfilePixelRow(previous.Top, Math.Max(previous.Bottom, yBottom),
+					previous.Volume + row.Volume, previous.Band == row.Band ? row.Band : ProfileBand.Neutral,
+					previous.ContainsPoc || containsPoc);
+				rows[rowCount - 1] = projected;
+			}
+			else
+			{
+				rows[rowCount++] = projected;
+			}
+
+			maxRowVolume = Math.Max(maxRowVolume, projected.Volume);
+		}
+
+		if (ProfileOpacity > 0)
+		{
+			context.DrawLine(GetPen(ProfileGuide, 1), right, Clamp(rangeTop, 0, region.Height - 1),
+				right, Clamp(rangeBottom, 0, region.Height - 1));
+			foreach (var row in rows[..rowCount])
+			{
+				var width = Math.Max(1, (int)Math.Round(maxWidth * (row.Volume / maxRowVolume)));
+				var color = ProfileColor;
+				if (ProfileUseZoneColors)
+				{
+					color = row.Band switch
+					{
+						ProfileBand.Premium => ResolvePremiumColor(),
+						ProfileBand.Discount => DiscountZoneColor,
+						ProfileBand.Equilibrium => EquilibriumZoneColor,
+						_ => color
+					};
+				}
+
+				if (ProfileHighlightPoc && row.ContainsPoc)
+					color = ProfilePocColor;
+
+				var height = Math.Max(1, row.Bottom - row.Top - ProfileRowGap);
+				context.FillRectangle(WithOpacity(color, ProfileOpacity),
+					new Rectangle(right - width, row.Top, width, height));
+			}
+		}
+
+		var y = ChartInfo.GetYByPrice(poc, false);
+		if (y < 0 || y >= region.Height)
+			return;
+
+		var left = right - maxWidth;
+		if (ProfileExtendPocLeft)
+			left = Math.Min(left, Math.Max(0, GetXByBarProjected(Math.Max(startBar, first))));
+		DrawStyledLine(context, GetPen(ProfilePocColor, ProfilePocLineWidth), left, y, right, y, ProfilePocLineStyle);
+		if (!ProfileShowPocLabel)
+			return;
+
+		var text = $"POC {poc.ToString("0.############################", CultureInfo.InvariantCulture)}";
+		if (profile.MissingPriceLevels)
+			text += " · 部分数据";
+		DrawProfileLabel(context, text, right, y < 22 ? y + 3 : y - 21, ProfilePocColor);
+	}
+
+	private void DrawProfileLabel(RenderContext context, string text, int right, int top, Color color)
+	{
+		var font = GetFont(LabelSizeOption.Tiny);
+		var width = Math.Min(right - 4, context.MeasureString(text, font).Width + 12);
+		var label = new Rectangle(right - width, Clamp(top, 0, ChartInfo.PriceChartContainer.Region.Height - 18), width, 18);
+		context.FillRectangle(ProfileLabelBackground, label);
+		context.DrawString(text, font, color, label, _centerFormat);
+	}
+
+	private Rectangle GetDashboardBounds(int lineCount)
 	{
 		var region = ChartInfo.PriceChartContainer.Region;
-		var font = GetDashboardFont();
 		var lineHeight = Math.Max(18, DashboardFontSize + 8);
-		var lines = BuildDashboardLines(snapshot);
-		var height = lineHeight * lines.Count + 14;
+		var height = lineHeight * lineCount + 14;
 		var width = Math.Min(DashboardWidth, Math.Max(180, region.Width - DashboardXOffset * 2));
 		var x = Math.Max(4, region.Width - width - DashboardXOffset);
 		var y = Math.Max(4, DashboardYOffset);
-		var panel = new Rectangle(x, y, width, height);
+		return new Rectangle(x, y, width, height);
+	}
+
+	private void DrawDashboard(RenderContext context, Rectangle panel, List<DashboardLine> lines)
+	{
+		var font = GetDashboardFont();
+		var lineHeight = Math.Max(18, DashboardFontSize + 8);
 
 		context.FillRectangle(WithOpacity(Color.Black, DashboardOpacity), panel);
 		context.DrawRectangle(GetPen(WithOpacity(Color.White, 35), 1), panel);
@@ -2013,7 +2280,57 @@ public class StructureMapAtasIndicator : Indicator
 
 	#region 工具函数
 
-	private void PublishRenderSnapshot()
+	private ProfileSnapshot UpdateSwingVolumeProfile(int bar)
+	{
+		if (!ShowSwingVolumeProfile || _premiumDiscountZones.Count == 0)
+			return null;
+
+		var startBar = _premiumDiscountZones[0].StartBar;
+		var lastClosedBar = bar - 1;
+		if (lastClosedBar < startBar)
+			return null;
+
+		if (startBar != _profileStartBar || lastClosedBar < _profileLastClosedBar)
+		{
+			_swingVolumeProfile.Clear();
+			_profileStartBar = startBar;
+			_profileLastClosedBar = startBar - 1;
+			_profileSnapshot = null;
+		}
+
+		var hasNewBars = lastClosedBar > _profileLastClosedBar;
+		for (var index = _profileLastClosedBar + 1; index <= lastClosedBar; index++)
+		{
+			var candle = GetCandle(index);
+			if (candle is null)
+			{
+				_swingVolumeProfile.MarkMissingPriceLevels();
+				continue;
+			}
+
+			var hasPriceLevels = false;
+			foreach (var level in candle.GetAllPriceLevels() ?? Enumerable.Empty<PriceVolumeInfo>())
+			{
+				if (level is null || level.Volume <= 0)
+					continue;
+
+				_swingVolumeProfile.Add(level.Price, level.Volume);
+				hasPriceLevels = true;
+			}
+
+			if (candle.Volume > 0 && !hasPriceLevels)
+				_swingVolumeProfile.MarkMissingPriceLevels();
+		}
+
+		_profileLastClosedBar = lastClosedBar;
+		var range = new ProfileRange(_trailing.Bottom, _trailing.Top);
+		if (hasNewBars || _profileSnapshot is null || _profileSnapshot.Range != range)
+			_profileSnapshot = _swingVolumeProfile.Build(range, InstrumentInfo?.TickSize ?? 0m, ProfileRowLimit);
+
+		return _profileSnapshot;
+	}
+
+	private void PublishRenderSnapshot(int bar)
 	{
 		var snapshot = new RenderSnapshot
 		{
@@ -2024,7 +2341,8 @@ public class StructureMapAtasIndicator : Indicator
 			FairValueGaps = ShowFairValueGaps ? CloneFvgs(_fairValueGaps) : Array.Empty<FvgZone>(),
 			EqualLevels = ShowEqualHighsLows ? _equalLevels.ToArray() : Array.Empty<EqualLevel>(),
 			MtfLevels = _mtfLevels.ToArray(),
-			PremiumDiscountZones = ShowPremiumDiscountZones ? _premiumDiscountZones.ToArray() : Array.Empty<PremiumDiscountZone>(),
+			PremiumDiscountZones = ShowSwingZones ? _premiumDiscountZones.ToArray() : Array.Empty<PremiumDiscountZone>(),
+			VolumeProfile = UpdateSwingVolumeProfile(bar),
 			TrailingTop = _trailing.Top,
 			TrailingBottom = _trailing.Bottom,
 			HasTrailingTop = _trailing.HasTop,
@@ -2047,7 +2365,7 @@ public class StructureMapAtasIndicator : Indicator
 		if (!newBar && now < _nextRenderRefreshTick)
 			return;
 
-		PublishRenderSnapshot();
+		PublishRenderSnapshot(bar);
 		_lastPublishedBar = bar;
 		_nextRenderRefreshTick = now + RenderRefreshIntervalMilliseconds;
 		RedrawChart();
@@ -2112,6 +2430,10 @@ public class StructureMapAtasIndicator : Indicator
 	private void ResetState()
 	{
 		Volatile.Write(ref _renderSnapshot, RenderSnapshot.Empty);
+		_swingVolumeProfile.Clear();
+		_profileSnapshot = null;
+		_profileStartBar = -1;
+		_profileLastClosedBar = -1;
 		_lastPublishedBar = -1;
 		_nextRenderRefreshTick = 0;
 		_opens.Clear();
@@ -3249,6 +3571,14 @@ public class StructureMapAtasIndicator : Indicator
 
 		[Display(Name = "变灰 / Gray")]
 		Gray
+	}
+
+	public enum VolumeProfilePlacement
+	{
+		[Display(Name = "贴近最新 K 线")]
+		AfterLastCandle,
+		[Display(Name = "靠近右侧价格轴")]
+		NearPriceAxis
 	}
 
 	public enum VisualLineStyle

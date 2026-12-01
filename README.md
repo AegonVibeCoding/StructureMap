@@ -2,7 +2,7 @@
 
 本仓库包含两个独立的市场结构辅助指标：
 
-- **ATAS 版**：C# 主图指标，显示 BOS、CHOCH、订单块（OB）、公平价值缺口（FVG）、EQH/EQL、强弱高低点、高估/折价区和状态面板。
+- **ATAS 版**：C# 主图指标，显示 BOS、CHOCH、订单块（OB）、公平价值缺口（FVG）、EQH/EQL、强弱高低点、高估/折价区、Swing 成交量分布（VP/POC）和状态面板。
 - **MT5 版**：MetaTrader 5 的 Smart Money Concepts 主图指标。
 
 它们都只用于图表分析和复盘，不自动下单，也不提供确定性交易建议。
@@ -13,6 +13,7 @@
 StructureMap/
 ├─ StructureMapAtasIndicator.cs              # ATAS 源码（已包含性能优化）
 ├─ StructureMapAtasIndicator.csproj          # ATAS 工程
+├─ SwingVolumeProfile.cs                   # Swing 逐价成交量与 POC 计算
 ├─ release/
 │  └─ StructureMapAtasIndicator.dll           # 已编译的 ATAS 发布文件
 ├─ MT5/
